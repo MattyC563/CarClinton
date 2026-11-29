@@ -32,20 +32,39 @@ def lap_table(
         raise ValueError("No beacon markers found in df.attrs['beacons'].")
 
     edges = [df.index[0]] + list(beacons)
+    # an "In Pit" channel that is zero for the whole log (as in your files) tells us nothing
+    has_pit = "In Pit" in df and df["In Pit"].max() > 0
     rows = []
     for i in range(len(edges) - 1):
         seg = df.loc[edges[i]:edges[i + 1]]
         fuel_avg_l = seg[fuel_channel].mean()
+        # pit-lane flag over [start, end): the boundary sample belongs to the next lap
+        pit = (seg["In Pit"].iloc[:-1] > 0) if has_pit else None
+        pit_any = bool(pit.any()) if has_pit and len(pit) else False
+        pit_at_start = bool(pit.iloc[0]) if has_pit and len(pit) else False
         rows.append({
             "lap": i + 1,
             "lap_time": edges[i + 1] - edges[i],
             "fuel_start_l": seg[fuel_channel].iloc[0],
             "fuel_end_l": seg[fuel_channel].iloc[-1],
             "fuel_avg_l": fuel_avg_l,
-            "in_pit": bool(seg["In Pit"].max()) if "In Pit" in seg else False,
+            "in_pit": pit_any,
+            # out lap: first lap of the log, or the lap that starts in the pit lane
+            "out_lap": (i == 0 and exclude_first_lap) or pit_at_start,
+            # in lap: the lap on which the car enters the pit lane
+            "in_lap": pit_any and not pit_at_start,
             "invalid": bool(seg["Lap Invalidated"].max()) if "Lap Invalidated" in seg else False,
         })
     laps = pd.DataFrame(rows).set_index("lap")
+
+    # No pit channel in this log? Fall back to "much slower than the median" = in/out lap.
+    laps["suspect_pit_lap"] = False
+    if not has_pit:
+        laps["suspect_pit_lap"] = laps["lap_time"] > 1.07 * laps["lap_time"].median()
+
+    # The stretch after the last beacon is an unfinished lap (e.g. the lap the driver comes in
+    # on). It never enters the table; just record how long it was.
+    laps.attrs["unfinished_s"] = float(df.index[-1] - edges[-1])
 
     # --- fuel correction -------------------------------------------------
     extra_l = laps["fuel_avg_l"] - reference_fuel_l
@@ -53,9 +72,8 @@ def lap_table(
     laps["fuel_adj_time"] = laps["lap_time"] - laps["fuel_correction"]
 
     # --- which laps count as "clean"? -----------------------------------
-    laps["clean"] = ~(laps["in_pit"] | laps["invalid"])
-    if exclude_first_lap:
-        laps.loc[laps.index[0], "clean"] = False
+    laps["clean"] = ~(laps["in_pit"] | laps["out_lap"] | laps["in_lap"]
+                      | laps["suspect_pit_lap"] | laps["invalid"])
 
     # --- flag mistakes: laps well above the (robust) wear trend ----------
     keep = laps["clean"].copy()
@@ -102,12 +120,17 @@ if __name__ == "__main__":
     import sys
     from motec_csv_to_df import load_motec_csv
 
+    if len(sys.argv) < 2:
+        sys.exit("This file is a module used by main.py - run main.py instead.\n"
+                 "(To test it alone, give it a CSV: python lap_analysis.py \"path/to/file.csv\")")
     df = load_motec_csv(sys.argv[1])
     laps = lap_table(df)
     out = laps.copy()
     out["lap_time"] = out["lap_time"].map(fmt_time)
     out["fuel_adj_time"] = out["fuel_adj_time"].map(fmt_time)
-    print(out[["lap_time", "fuel_avg_l", "fuel_correction", "fuel_adj_time", "clean", "mistake"]].round(2))
+    print(out[["lap_time", "fuel_avg_l", "fuel_correction", "fuel_adj_time",
+               "out_lap", "in_lap", "clean", "mistake"]].round(2))
+    print(f"\nUnfinished lap after the last beacon (ignored): {laps.attrs['unfinished_s']:.1f} s")
     if "wear_s_per_lap" in laps.attrs:
         print(f"\nTyre wear trend: {laps.attrs['wear_s_per_lap']:+.3f} s/lap")
     plot_laps(laps)

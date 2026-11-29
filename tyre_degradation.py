@@ -21,6 +21,7 @@ import re
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.isotonic import IsotonicRegression
 
 
 # ---------------------------------------------------------------------------
@@ -95,10 +96,14 @@ def degradation_table(result, track_temp=None):
         lo, hi = result["life_range"].loc[compound]
         life = np.arange(lo, hi + 1)
         X = pd.DataFrame({"TyreLife": life, "Compound": num, "TrackTemp": temp})
-        pred = result["model"].predict(X)
+        raw = result["model"].predict(X)
+        # Tyres don't get faster with age, so force the curve to be non-decreasing (isotonic
+        # regression). This is the same curve the strategy optimiser uses.
+        pred = IsotonicRegression(increasing=True).fit_transform(life, raw) if len(life) > 1 else raw
         frames.append(pd.DataFrame({
             "Compound": compound,
             "TyreLife": life,
+            "RawForest": raw,
             "PredLapTime": pred,
             "DegVsFresh": pred - pred[0],
             "DegPerLap": np.r_[np.nan, np.diff(pred)],
@@ -119,16 +124,20 @@ def plot_degradation(table, data=None):
 
     fig, ax = plt.subplots(figsize=(10, 5))
     for compound, g in table.groupby("Compound"):
-        ax.plot(g["TyreLife"], g["DegVsFresh"], "o-", label=f"{compound} (model)")
+        first = g["PredLapTime"].iloc[0]
+        ax.plot(g["TyreLife"], g["DegVsFresh"], "o-", lw=2.5, color="black",
+                label=f"{compound} used by strategy (never improves with age)")
+        ax.plot(g["TyreLife"], g["RawForest"] - first, "--", color="grey", lw=1,
+                label=f"{compound} raw random forest")
         if data is not None:
             d = data[data["Compound"] == compound]
-            first = g["PredLapTime"].iloc[0]
-            ax.plot(d["TyreLife"], d["FuelCorrectedLapTimes"] - first, "x", alpha=0.5,
-                    label=f"{compound} (actual laps)")
-    ax.set_xlabel("Tyre life (laps)")
+            for key, dd in d.groupby("Stint" if "Stint" in d else "Compound"):
+                ax.plot(dd["TyreLife"], dd["FuelCorrectedLapTimes"] - first, "x", ms=8,
+                        label=f"actual laps, tyre set {key}")
+    ax.set_xlabel("Tyre life (laps on the set)")
     ax.set_ylabel("Time lost vs freshest lap (s)")
     ax.grid(alpha=0.3)
-    ax.legend()
+    ax.legend(fontsize=8)
     fig.tight_layout()
     plt.show()
 
